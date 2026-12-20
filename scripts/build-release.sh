@@ -5,7 +5,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VENV_DIR="${REPO_DIR}/.venv"
 DIST_DIR="${REPO_DIR}/dist"
 BUILD_DIR="${REPO_DIR}/build"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 echo "============================================================"
 echo "  Building LinuxDeck v${VERSION} Release Artifacts"
@@ -31,6 +31,9 @@ echo "[2/3] Compiling standalone single-file Linux executable (PyInstaller)..."
     --hidden-import "PyQt6.QtWidgets" \
     --hidden-import "serial.tools.list_ports" \
     --hidden-import "websockets.sync.client" \
+    --hidden-import "grpc" \
+    --hidden-import "google.protobuf" \
+    --collect-submodules "linuxdeck.integrations.sc_proto" \
     --distpath "${DIST_DIR}" \
     --workpath "${BUILD_DIR}/pyinstaller" \
     --specpath "${BUILD_DIR}" \

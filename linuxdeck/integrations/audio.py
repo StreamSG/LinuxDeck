@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -47,6 +48,8 @@ class PipeWireController:
         self.app_streams: dict[str, AudioEndpoint] = {}
         self.default_sink: str = ""
         self.default_source: str = ""
+        self.starting_easyeffects: bool = False
+        self._last_easyeffects_launch_time: float = 0.0
         # Virtual state for app targets when the app is not currently playing audio
         self._virtual_app_state: dict[str, tuple[float, bool]] = {}
         self._last_poll = 0.0
@@ -89,6 +92,10 @@ class PipeWireController:
                     self.sinks = sinks
                     self.sources = sources
                     self.app_streams = apps
+                    if any("easyeffects" in k.lower() for k in sinks) or any(
+                        "easyeffects" in k.lower() for k in sources
+                    ):
+                        self.starting_easyeffects = False
         except Exception as exc:
             logger.debug("PipeWire refresh error: %s", exc)
 
@@ -273,11 +280,99 @@ class PipeWireController:
 
         return ep
 
-    def toggle_mute(self, target: str) -> Optional[AudioEndpoint]:
-        """Optimistically toggle mute in memory and fire pactl asynchronously."""
+    @staticmethod
+    def is_easyeffects_target(target: str) -> bool:
+        """Return True if a target/param or label refers to EasyEffects."""
+        t = (target or "").strip().lower()
+        return "easyeffects" in t or "easyfx" in t
+
+    def is_easyeffects_running(self) -> bool:
+        """Return True if EasyEffects virtual sink or source is active in PipeWire."""
+        with self._lock:
+            return any("easyeffects" in k.lower() for k in self.sinks) or any(
+                "easyeffects" in k.lower() for k in self.sources
+            )
+
+    def is_easyeffects_process_running(self) -> bool:
+        """Return True if an EasyEffects process is running or was just launched."""
+        if self.is_easyeffects_running():
+            return True
+        if (time.monotonic() - self._last_easyeffects_launch_time) < 6.0:
+            return True
+        try:
+            import psutil
+
+            for proc in psutil.process_iter(["name", "cmdline"]):
+                pname = (proc.info.get("name") or "").lower()
+                if "easyeffects" in pname:
+                    return True
+                cmdline = " ".join(proc.info.get("cmdline") or ()).lower()
+                if "easyeffects" in cmdline:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _spawn_easyeffects_process(self) -> None:
+        """Spawn EasyEffects (native or Flatpak) in a detached session."""
+        if shutil.which("easyeffects"):
+            cmd = ["easyeffects"]
+        else:
+            cmd = ["flatpak", "run", "com.github.wwmm.easyeffects"]
+        subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    def _wait_for_easyeffects_ready(
+        self, set_default_sink_when_ready: bool = False, timeout: float = 12.0
+    ) -> None:
+        """Poll PipeWire briefly after launching EasyEffects so UI updates from IDLE as soon as endpoints appear."""
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                self._last_user_action_time = 0.0
+                self.refresh(force=True)
+                if self.is_easyeffects_running():
+                    self.starting_easyeffects = False
+                    if set_default_sink_when_ready:
+                        self.set_default_sink("easyeffects_sink", auto_launch=False)
+                    return
+                time.sleep(0.25)
+        finally:
+            self.starting_easyeffects = False
+
+    def launch_easyeffects(self, set_default_sink_when_ready: bool = False) -> bool:
+        """Launch EasyEffects when an IDLE EasyEffects dial or button is pressed."""
+        if self.is_easyeffects_running():
+            return False
+        self.starting_easyeffects = True
+        if not self.is_easyeffects_process_running():
+            self._last_easyeffects_launch_time = time.monotonic()
+            try:
+                self._spawn_easyeffects_process()
+            except Exception as exc:
+                logger.error("Failed to launch EasyEffects: %s", exc)
+                self.starting_easyeffects = False
+                return False
+        threading.Thread(
+            target=self._wait_for_easyeffects_ready,
+            args=(set_default_sink_when_ready,),
+            daemon=True,
+        ).start()
+        return True
+
+    def toggle_mute(self, target: str, auto_launch: bool = True) -> Optional[AudioEndpoint]:
+        """Optimistically toggle mute in memory and fire pactl asynchronously.
+        If the target is an IDLE EasyEffects endpoint, automatically launch EasyEffects.
+        """
         self._last_user_action_time = time.monotonic()
         ep = self.resolve_target(target)
         if ep is None:
+            if auto_launch and self.is_easyeffects_target(target):
+                self.launch_easyeffects()
             return None
 
         ep.muted = not ep.muted
@@ -303,11 +398,17 @@ class PipeWireController:
 
         return ep
 
-    def set_default_sink(self, query: str) -> Optional[AudioEndpoint]:
-        """Optimistically set the default PipeWire audio output sink."""
+    def set_default_sink(self, query: str, auto_launch: bool = True) -> Optional[AudioEndpoint]:
+        """Optimistically set the default PipeWire audio output sink.
+        If the target is an IDLE EasyEffects sink, launch EasyEffects and switch once ready.
+        """
         self._last_user_action_time = time.monotonic()
         ep = self.resolve_target(query)
-        if ep and ep.kind == "sink":
+        if ep is None:
+            if auto_launch and self.is_easyeffects_target(query):
+                self.launch_easyeffects(set_default_sink_when_ready=True)
+            return None
+        if ep.kind == "sink":
             self.default_sink = ep.id
             try:
                 subprocess.Popen(

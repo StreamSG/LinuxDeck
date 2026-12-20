@@ -236,6 +236,7 @@ class LoupedeckDriver:
                 xonxoff=False,
                 rtscts=False,
                 dsrdtr=False,
+                exclusive=True,
             )
             ser.reset_input_buffer()
             ser.reset_output_buffer()
@@ -247,35 +248,47 @@ class LoupedeckDriver:
         self._serial = ser
 
         try:
-            # 1. Always send a WebSocket Close frame first in case the MCU was left in WS mode
-            ser.write(WS_CLOSE_FRAME)
-            ser.flush()
-            time.sleep(0.05)
-            ser.reset_input_buffer()
+            handshake_ok = False
+            for attempt in range(2):
+                # 1. Send a WebSocket Close frame first in case the MCU was left in WS mode
+                ser.write(WS_CLOSE_FRAME)
+                ser.flush()
+                time.sleep(0.08 if attempt == 0 else 0.15)
+                ser.reset_input_buffer()
 
-            # 2. Send HTTP WebSocket Upgrade request and wait 120ms for full MCU response buffer
-            ser.write(WS_UPGRADE_REQUEST)
-            ser.flush()
-            time.sleep(0.12)
+                # 2. Send HTTP WebSocket Upgrade request and wait for full MCU response buffer
+                ser.write(WS_UPGRADE_REQUEST)
+                ser.flush()
+                time.sleep(0.14 if attempt == 0 else 0.20)
 
-            handshake_buf = bytearray()
-            while ser.in_waiting > 0:
-                handshake_buf.extend(ser.read(ser.in_waiting))
-                time.sleep(0.01)
-            ser.reset_input_buffer()
+                handshake_buf = bytearray()
+                while ser.in_waiting > 0:
+                    handshake_buf.extend(ser.read(ser.in_waiting))
+                    time.sleep(0.01)
+                ser.reset_input_buffer()
 
-            if b"101 Switching Protocols" in handshake_buf:
-                logger.info(
-                    "WebSocket upgrade handshake succeeded on %s (%s, drained %d bytes)",
+                if b"101 Switching Protocols" in handshake_buf:
+                    logger.info(
+                        "WebSocket upgrade handshake succeeded on %s (%s, drained %d bytes)",
+                        target_port,
+                        self.device_name,
+                        len(handshake_buf),
+                    )
+                    handshake_ok = True
+                    break
+                elif len(handshake_buf) > 0:
+                    logger.info(
+                        "Device on %s ready (drained %d handshake bytes)",
+                        target_port,
+                        len(handshake_buf),
+                    )
+                    handshake_ok = True
+                    break
+
+            if not handshake_ok:
+                logger.warning(
+                    "Device on %s returned 0 handshake bytes after retry; attempting connection...",
                     target_port,
-                    self.device_name,
-                    len(handshake_buf),
-                )
-            else:
-                logger.info(
-                    "Device on %s ready (drained %d handshake bytes)",
-                    target_port,
-                    len(handshake_buf),
                 )
         except Exception as exc:
             logger.error("Handshake failed on %s: %s", target_port, exc)
@@ -283,6 +296,8 @@ class LoupedeckDriver:
             self._serial = None
             return False
 
+        self.serial_number = ""
+        self.firmware_version = ""
         self._event_queue = queue.SimpleQueue()
         self._pending_dial_deltas.clear()
         self._running = True
@@ -298,6 +313,16 @@ class LoupedeckDriver:
         self._dispatch_thread.start()
 
         self.request_device_info()
+
+        # If the initial handshake returned 0 bytes and the MCU still didn't respond to device info,
+        # disconnect so the daemon loop will cleanly retry rather than staying stuck on a black screen.
+        if not handshake_ok and not self.firmware_version and not self.serial_number:
+            logger.warning(
+                "MCU on %s did not respond to device info query; resetting connection for retry.",
+                target_port,
+            )
+            self.disconnect()
+            return False
 
         if self.on_connection_changed:
             try:

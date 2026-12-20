@@ -46,10 +46,13 @@ class OBSController:
         self.record_timecode = ""
         self.streaming = False
         self.stream_timecode = ""
+        self.starting_stream = False
+        self.starting_record = False
 
         self._ws: Any = None
         self._req_id = 1
         self._last_connect_attempt = 0.0
+        self._last_launch_time = 0.0
 
         self.load_obs_config()
         self.load_static_scenes()
@@ -114,12 +117,12 @@ class OBSController:
         auth_hash = hashlib.sha256((secret + challenge).encode("utf-8")).digest()
         return base64.b64encode(auth_hash).decode("ascii")
 
-    def _ensure_connected(self) -> bool:
+    def _ensure_connected(self, force: bool = False) -> bool:
         if self.connected and self._ws is not None:
             return True
 
         now = time.monotonic()
-        if (now - self._last_connect_attempt) < 3.0:
+        if not force and (now - self._last_connect_attempt) < 3.0:
             return False
         self._last_connect_attempt = now
 
@@ -154,10 +157,15 @@ class OBSController:
             self._ws = None
             return False
 
-    def request(self, request_type: str, request_data: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+    def request(
+        self,
+        request_type: str,
+        request_data: Optional[dict[str, Any]] = None,
+        force_connect: bool = False,
+    ) -> Optional[dict[str, Any]]:
         """Send an OBS WebSocket v5 Request (OpCode 6) and wait for RequestResponse (OpCode 7)."""
         with self._lock:
-            if not self._ensure_connected():
+            if not self._ensure_connected(force=force_connect):
                 return None
 
             req_id = str(self._req_id)
@@ -205,12 +213,16 @@ class OBSController:
         rec_resp = self.request("GetRecordStatus")
         if rec_resp is not None:
             self.recording = bool(rec_resp.get("outputActive", False))
+            if self.recording:
+                self.starting_record = False
             tc = str(rec_resp.get("outputTimecode", ""))
             self.record_timecode = tc.split(".")[0] if tc else ""
 
         stream_resp = self.request("GetStreamStatus")
         if stream_resp is not None:
             self.streaming = bool(stream_resp.get("outputActive", False))
+            if self.streaming:
+                self.starting_stream = False
             tc = str(stream_resp.get("outputTimecode", ""))
             self.stream_timecode = tc.split(".")[0] if tc else ""
 
@@ -222,33 +234,103 @@ class OBSController:
         self.request("SetCurrentProgramScene", {"sceneName": scene_name})
         return True
 
-    def toggle_record(self) -> bool:
-        """Toggle OBS recording on/off."""
-        if not self.connected:
-            return False
-        resp = self.request("ToggleRecord")
-        if resp is not None:
-            self.recording = bool(resp.get("outputActive", not self.recording))
+    def is_obs_process_running(self) -> bool:
+        """Return True if an OBS Studio process is currently running or was just launched."""
+        if self.connected:
+            return True
+        if (time.monotonic() - self._last_launch_time) < 12.0:
+            return True
+        try:
+            import psutil
+
+            for proc in psutil.process_iter(["name"]):
+                if (proc.info.get("name") or "").lower() == "obs":
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def launch_obs_if_needed(self) -> bool:
+        """Launch OBS Studio if it is not already connected or running. Returns True if launched."""
+        with self._lock:
+            if self._ensure_connected(force=True):
+                return False
+        if not self.is_obs_process_running():
+            self.launch_obs()
             return True
         return False
 
-    def toggle_stream(self) -> bool:
-        """Toggle OBS streaming on/off."""
-        if not self.connected:
-            return False
-        resp = self.request("ToggleStream")
+    def _wait_and_execute_when_ready(self, action: str, timeout: float = 25.0) -> None:
+        """Background worker that waits for OBS WebSocket to come online after launch and starts stream/record."""
+        deadline = time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                with self._lock:
+                    ready = self._ensure_connected(force=True)
+                if ready:
+                    # Give OBS plugins & scenes a brief moment to settle after WebSocket hello
+                    time.sleep(0.5)
+                    if action == "stream":
+                        self.request("StartStream", force_connect=True)
+                        self.streaming = True
+                        self.starting_stream = False
+                        logger.info("OBS finished launching -> started live stream automatically.")
+                    elif action == "record":
+                        self.request("StartRecord", force_connect=True)
+                        self.recording = True
+                        self.starting_record = False
+                        logger.info("OBS finished launching -> started recording automatically.")
+                    self.poll_status()
+                    return
+                time.sleep(0.4)
+        finally:
+            if action == "stream":
+                self.starting_stream = False
+            elif action == "record":
+                self.starting_record = False
+
+    def toggle_record(self, auto_launch: bool = True) -> bool:
+        """Toggle OBS recording on/off, automatically launching OBS if it isn't open."""
+        resp = self.request("ToggleRecord", force_connect=True)
+        if resp is not None:
+            self.recording = bool(resp.get("outputActive", not self.recording))
+            return True
+        if auto_launch:
+            self.starting_record = True
+            self.launch_obs_if_needed()
+            threading.Thread(
+                target=self._wait_and_execute_when_ready,
+                args=("record",),
+                daemon=True,
+            ).start()
+            return True
+        return False
+
+    def toggle_stream(self, auto_launch: bool = True) -> bool:
+        """Toggle OBS streaming on/off, automatically launching OBS if it isn't open."""
+        resp = self.request("ToggleStream", force_connect=True)
         if resp is not None:
             self.streaming = bool(resp.get("outputActive", not self.streaming))
+            return True
+        if auto_launch:
+            self.starting_stream = True
+            self.launch_obs_if_needed()
+            threading.Thread(
+                target=self._wait_and_execute_when_ready,
+                args=("stream",),
+                daemon=True,
+            ).start()
             return True
         return False
 
     def launch_obs(self) -> None:
         """Ensure obs-websocket is enabled in config and launch OBS Studio (native or Flatpak)."""
         self.ensure_websocket_enabled_in_config()
+        self._last_launch_time = time.monotonic()
         if shutil.which("obs"):
-            cmd = ["obs"]
+            cmd = ["obs", "--disable-shutdown-check"]
         else:
-            cmd = ["flatpak", "run", "com.obsproject.Studio"]
+            cmd = ["flatpak", "run", "com.obsproject.Studio", "--disable-shutdown-check"]
         subprocess.Popen(
             cmd,
             stdout=subprocess.DEVNULL,

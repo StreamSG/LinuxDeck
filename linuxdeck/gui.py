@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 from typing import Optional
 
 from PIL import Image
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QFormLayout,
     QFrame,
     QGroupBox,
@@ -35,12 +37,21 @@ from PyQt6.QtWidgets import (
 
 from .autodiscover import _shorten_audio_label, discover_system_environment
 from .controller import StreamControllerEngine
+from .integrations.sc_telemetry import (
+    SC_ANNUNCIATOR_DEFS,
+    SC_BUILTIN_ACTIONS,
+    SC_DIAL_MODES,
+    SC_GAUGE_DEFS,
+    SC_STATE_TOGGLES,
+    discover_sc_passphrase,
+)
 
 ICON_CHOICES = [
     "scene",
     "record",
     "stream",
     "obs",
+    "viewers",
     "headset",
     "speaker",
     "mic",
@@ -62,32 +73,59 @@ ICON_CHOICES = [
     "brightness",
     "clock",
     "lock",
+    "ship",
+    "starmap",
+    "mobiglas",
+    "comms",
+    "visor",
+    "check",
+    "close",
+    "star",
+    "keybind",
+    "flame",
+    "boost",
+    "stealth",
+    "chart",
+    "batt",
+    "shift",
     "default",
 ]
 
 KEY_ACTION_TYPES = [
+    "keybind",
+    "command",
     "obs_scene",
     "obs_record",
     "obs_stream",
     "obs_launch",
+    "stream_viewers",
     "audio_mute",
     "audio_default_sink",
     "media",
     "telemetry",
-    "command",
+    "sc_gauge",
+    "sc_toggle",
+    "sc_action",
+    "sc_annunciator",
     "brightness_delta",
     "page",
+    "page_cycle",
     "none",
 ]
 
 DIAL_ACTION_TYPES = [
     "audio",
+    "sc_dial",
     "brightness",
     "page_cycle",
 ]
 
 BUTTON_ACTION_TYPES = [
     "page",
+    "page_cycle",
+    "sc_action",
+    "sc_toggle",
+    "keybind",
     "audio_mute",
     "obs_record",
     "obs_stream",
@@ -103,6 +141,8 @@ class BridgeSignals(QObject):
     event_logged = pyqtSignal(str)
     page_changed = pyqtSignal(int)
     status_changed = pyqtSignal(bool, str, str)
+    show_requested = pyqtSignal()
+    twitch_tested = pyqtSignal(object)
 
 
 class ScreenCanvasWidget(QWidget):
@@ -111,6 +151,7 @@ class ScreenCanvasWidget(QWidget):
     key_selected = pyqtSignal(int)
     key_triggered = pyqtSignal(int)
     strip_selected = pyqtSignal(int)
+    strip_triggered = pyqtSignal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -187,6 +228,8 @@ class ScreenCanvasWidget(QWidget):
         kind, idx = self._map_pos(event.position())
         if kind == "key":
             self.key_triggered.emit(idx)
+        else:
+            self.strip_triggered.emit(idx)
 
 
 def get_app_icon() -> QIcon:
@@ -238,6 +281,7 @@ class StreamControllerMainWindow(QMainWindow):
 
         self.selected_kind = "key"
         self.selected_index = 0
+        self.editing_shift_layer = False
 
         self._build_ui()
         self._setup_tray()
@@ -246,6 +290,7 @@ class StreamControllerMainWindow(QMainWindow):
         self.signals.event_logged.connect(self._on_event_logged)
         self.signals.page_changed.connect(self._on_page_changed)
         self.signals.status_changed.connect(self._on_status_changed)
+        self.signals.show_requested.connect(self._restore_from_tray)
 
         self.engine.on_screen_updated = lambda img: self.signals.screen_updated.emit(img)
         self.engine.on_event_log = lambda msg: self.signals.event_logged.emit(msg)
@@ -262,7 +307,7 @@ class StreamControllerMainWindow(QMainWindow):
 
         self._led_timer = QTimer(self)
         self._led_timer.timeout.connect(self._sync_hw_button_styles)
-        self._led_timer.start(400)
+        self._led_timer.start(80)
 
         if start_minimized:
             self.hide()
@@ -350,6 +395,16 @@ class StreamControllerMainWindow(QMainWindow):
         btn_autoconfig.clicked.connect(self._run_auto_configure)
         top_bar.addWidget(btn_autoconfig)
 
+        btn_twitch = QPushButton("Twitch Viewers...")
+        btn_twitch.setToolTip("Configure Twitch Helix API credentials and channel for live Current Viewers display")
+        btn_twitch.clicked.connect(self._open_twitch_settings_dialog)
+        top_bar.addWidget(btn_twitch)
+
+        btn_sc5 = QPushButton("SC 5.0 Telemetry...")
+        btn_sc5.setToolTip("Configure Star Citizen 5.0 gRPC Telemetry API (127.0.0.1:2942), passphrase, and cockpit pages")
+        btn_sc5.clicked.connect(self._open_sc_telemetry_dialog)
+        top_bar.addWidget(btn_sc5)
+
         btn_service = QPushButton("Install Autostart Service")
         btn_service.clicked.connect(self._install_systemd_service)
         top_bar.addWidget(btn_service)
@@ -363,18 +418,10 @@ class StreamControllerMainWindow(QMainWindow):
         left_col = QVBoxLayout()
         left_col.setSpacing(10)
 
-        page_bar = QHBoxLayout()
-        page_bar.addWidget(QLabel("Active Page:"))
+        self.page_bar_layout = QHBoxLayout()
         self.page_buttons: list[QPushButton] = []
-        for idx, page in enumerate(self.engine.profile.pages):
-            btn = QPushButton(f"{idx + 1}: {page.name}")
-            btn.setCheckable(True)
-            btn.setChecked(idx == self.engine.current_page_index)
-            btn.clicked.connect(lambda _checked, i=idx: self.engine.set_page(i))
-            self.page_buttons.append(btn)
-            page_bar.addWidget(btn)
-        page_bar.addStretch()
-        left_col.addLayout(page_bar)
+        self._rebuild_page_buttons()
+        left_col.addLayout(self.page_bar_layout)
 
         deck_box = QGroupBox("LinuxDeck Live Surface (Click to Edit, Double-Click Key to Trigger)")
         deck_v = QVBoxLayout(deck_box)
@@ -390,6 +437,7 @@ class StreamControllerMainWindow(QMainWindow):
         self.canvas.key_selected.connect(lambda k: self._load_selection_into_inspector("key", k))
         self.canvas.key_triggered.connect(lambda k: self.engine.trigger_key(k))
         self.canvas.strip_selected.connect(lambda d: self._load_selection_into_inspector("dial", d))
+        self.canvas.strip_triggered.connect(lambda d: self.engine._on_hw_dial_press(d, True))
         deck_mid.addWidget(self.canvas)
 
         right_dials_col = QVBoxLayout()
@@ -400,6 +448,13 @@ class StreamControllerMainWindow(QMainWindow):
         deck_v.addLayout(deck_mid)
 
         btn_row = QHBoxLayout()
+        self.btn_shift_toggle = QPushButton("Shift (○)")
+        self.btn_shift_toggle.setCheckable(True)
+        self.btn_shift_toggle.setToolTip("Toggle between normal bottom buttons and Shift Layer (Hold Circle ○ + Button 1-7)")
+        self.btn_shift_toggle.setMinimumHeight(38)
+        self.btn_shift_toggle.toggled.connect(self._on_shift_layer_toggled)
+        btn_row.addWidget(self.btn_shift_toggle)
+
         self.hw_btn_widgets: list[QPushButton] = []
         for b_idx in range(8):
             lbl = "Home (0)" if b_idx == 0 else f"Btn {b_idx}"
@@ -511,8 +566,6 @@ class StreamControllerMainWindow(QMainWindow):
         return frame
 
     def _setup_tray(self) -> None:
-        if not QSystemTrayIcon.isSystemTrayAvailable():
-            return
         app_icon = get_app_icon()
         if app_icon.isNull():
             pix = QPixmap(32, 32)
@@ -538,6 +591,9 @@ class StreamControllerMainWindow(QMainWindow):
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            QTimer.singleShot(2000, self.tray.show)
+            QTimer.singleShot(5000, self.tray.show)
 
     def _restore_from_tray(self) -> None:
         self.showNormal()
@@ -603,7 +659,7 @@ class StreamControllerMainWindow(QMainWindow):
 
         elif kind == "button":
             bcfg = self.engine.profile.buttons[index]
-            lbl_name = "Home Circle (0)" if index == 0 else f"Bottom Button #{index}"
+            lbl_name = "Home Circle (0) [Tap / Hold Modifier]" if index == 0 else f"Bottom Button #{index}"
             self.lbl_selected_header.setText(f"Editing: {lbl_name}")
             self.inp_title.setText(bcfg.label)
             self.cmb_icon.setEnabled(False)
@@ -611,6 +667,17 @@ class StreamControllerMainWindow(QMainWindow):
             self.cmb_action_type.addItems(BUTTON_ACTION_TYPES)
             self.cmb_action_type.setCurrentText(bcfg.action_type)
             self.inp_param.setText(bcfg.param)
+            self.spin_step.setEnabled(False)
+
+        elif kind == "shift_button":
+            scfg = self.engine.profile.shift_buttons[index]
+            self.lbl_selected_header.setText(f"Editing: Shift Layer (Hold ○ + Button #{index})")
+            self.inp_title.setText(scfg.label)
+            self.cmb_icon.setEnabled(False)
+            self.inp_color.setText(scfg.color)
+            self.cmb_action_type.addItems(BUTTON_ACTION_TYPES)
+            self.cmb_action_type.setCurrentText(scfg.action_type)
+            self.inp_param.setText(scfg.param)
             self.spin_step.setEnabled(False)
 
         self.cmb_action_type.blockSignals(False)
@@ -641,6 +708,14 @@ class StreamControllerMainWindow(QMainWindow):
             for sc in self.engine.obs.scenes:
                 self.cmb_presets.addItem(f"OBS Scene: {sc}", sc)
 
+        elif at == "stream_viewers":
+            eff_ch = self.engine.twitch.effective_channel
+            if eff_ch:
+                self.cmb_presets.addItem(f"Auto-Detected Channel ({eff_ch})", "")
+            else:
+                self.cmb_presets.addItem("Auto-Detected Channel (Twitch)", "auto")
+            self.cmb_presets.addItem("StreamSG (Twitch)", "StreamSG")
+
         elif at == "media":
             for m in ("PlayPause", "Next", "Previous", "Stop"):
                 self.cmb_presets.addItem(f"MPRIS: {m}", m)
@@ -661,9 +736,47 @@ class StreamControllerMainWindow(QMainWindow):
             ]:
                 self.cmb_presets.addItem(desc, code)
 
+        elif at == "keybind":
+            for code, desc in [
+                ("F1", "Star Citizen: mobiGlas (F1)"),
+                ("F2", "Star Citizen: Starmap / Route Planner (F2)"),
+                ("F11", "Star Citizen: Comms / Friends / ATC (F11)"),
+                ("F12", "Star Citizen: Toggle Chat Visor HUD (F12)"),
+                ("LBracket", "Star Citizen: Accept Invite / Notification ([)"),
+                ("RBracket", "Star Citizen: Decline Invite / Notification (])"),
+                ("F4", "Star Citizen: Toggle 3rd-Person Camera (F4)"),
+                ("LAlt+X", "Star Citizen: Wipe Helmet Visor (LAlt+X)"),
+                ("LAlt+H", "Star Citizen: Toggle Helmet On/Off (LAlt+H)"),
+                ("F3", "Star Citizen: Inspect Item in Hand (F3)"),
+                ("T", "Star Citizen: On-Foot Flashlight (T)"),
+                ("Apostrophe", "Star Citizen: Drop Held Item (')"),
+                ("LAlt+N", "Star Citizen: Request ATC Landing/Takeoff (LAlt+N)"),
+                ("N", "Star Citizen: Landing Gear Toggle (N)"),
+                ("Hold:N", "Star Citizen: Autoland Hold (Hold:N)"),
+                ("LAlt+R", "Star Citizen: Flight Ready (LAlt+R)"),
+                ("U", "Star Citizen: Ship Power Toggle (U)"),
+                ("I", "Star Citizen: Ship Engines Toggle (I)"),
+                ("O", "Star Citizen: Ship Shields Toggle (O)"),
+                ("P", "Star Citizen: Ship Weapons Toggle (P)"),
+                ("KP1", "Star Citizen Emote: At Ease (Numpad 1)"),
+                ("KP2", "Star Citizen Emote: Attention (Numpad 2)"),
+                ("KP3", "Star Citizen Emote: Salute (Numpad 3)"),
+                ("KP4", "Star Citizen Emote: Sit (Numpad 4)"),
+                ("KP5", "Star Citizen Emote: Rude (Numpad 5)"),
+                ("KP6", "Star Citizen Emote: Flex (Numpad 6)"),
+                ("KP7", "Star Citizen Emote: Taunt (Numpad 7)"),
+                ("KP8", "Star Citizen Emote: Threaten (Numpad 8)"),
+                ("KP9", "Star Citizen Emote: Wave (Numpad 9)"),
+            ]:
+                self.cmb_presets.addItem(desc, code)
+
         elif at == "command":
             sys_info = discover_system_environment()
             presets = [
+                ("Star Citizen: Launch (Auto VR / OpenTrack)", sys_info.sc_launch_cmd),
+                ("Star Citizen: Launch Flat + OpenTrack", sys_info.sc_flat_cmd),
+                ("Star Citizen: Launch VR Mode (SteamVR/OpenXR)", sys_info.sc_vr_cmd),
+                ("Star Citizen: Open LUG Helper", sys_info.lug_helper_cmd),
                 (f"Launch {sys_info.chat_app.title}", sys_info.chat_app.command),
                 (f"Launch {sys_info.browser_app.title}", sys_info.browser_app.command),
                 (f"Launch {sys_info.game_app.title}", sys_info.game_app.command),
@@ -680,6 +793,42 @@ class StreamControllerMainWindow(QMainWindow):
         elif at == "page":
             for idx, pg in enumerate(self.engine.profile.pages):
                 self.cmb_presets.addItem(f"Page {idx + 1}: {pg.name}", str(idx))
+            self.cmb_presets.addItem("Cycle Next Page (next)", "next")
+            self.cmb_presets.addItem("Cycle Previous Page (prev)", "prev")
+
+        elif at == "page_cycle":
+            self.cmb_presets.addItem("Cycle Next Page (next)", "next")
+            self.cmb_presets.addItem("Cycle Previous Page (prev)", "prev")
+
+        elif at == "sc_gauge":
+            for gid, (lbl, _icon, _col) in SC_GAUGE_DEFS.items():
+                self.cmb_presets.addItem(f"SC 5.0 Gauge: {lbl} ({gid})", gid)
+
+        elif at == "sc_toggle":
+            for tid, (lbl, act_name, _icon, _col) in SC_STATE_TOGGLES.items():
+                self.cmb_presets.addItem(f"SC 5.0 Toggle: {lbl} ({act_name})", tid)
+
+        elif at == "sc_annunciator":
+            for aid, (lbl, long_lbl) in SC_ANNUNCIATOR_DEFS.items():
+                self.cmb_presets.addItem(f"SC 5.0 Lamp: {lbl} — {long_lbl}", aid)
+
+        elif at == "sc_action":
+            friendly = {a: lbl for a, _cat, _hold, lbl in SC_BUILTIN_ACTIONS}
+            snap = self.engine.sc_telemetry.snapshot
+            actions_src = snap.triggerable_actions if snap.triggerable_actions else [
+                (a, c, h) for a, c, h, _lbl in SC_BUILTIN_ACTIONS
+            ]
+            for act_name, cat, holdable in actions_src:
+                lbl = friendly.get(act_name, act_name)
+                if holdable:
+                    self.cmb_presets.addItem(f"[{cat}] {lbl} (Hold 1.2s)", f"{act_name}:1200")
+                else:
+                    self.cmb_presets.addItem(f"[{cat}] {lbl} ({act_name})", act_name)
+
+        elif at == "sc_dial":
+            for mode_id, (lbl, tabs) in SC_DIAL_MODES.items():
+                desc = f"SC 5.0 Dial: {lbl} ({', '.join(tabs[:3]) + '...' if tabs else 'direct control'})"
+                self.cmb_presets.addItem(desc, mode_id)
 
     def _on_preset_chosen(self, index: int) -> None:
         val = self.cmb_presets.itemData(index)
@@ -716,11 +865,293 @@ class StreamControllerMainWindow(QMainWindow):
             bcfg.color = self.inp_color.text().strip() or "#00FF66"
             bcfg.action_type = self.cmb_action_type.currentText()
             bcfg.param = self.inp_param.text().strip()
+        elif kind == "shift_button":
+            scfg = self.engine.profile.shift_buttons[idx]
+            scfg.label = self.inp_title.text().strip() or f"Shift {idx}"
+            scfg.color = self.inp_color.text().strip() or "#00E5FF"
+            scfg.action_type = self.cmb_action_type.currentText()
+            scfg.param = self.inp_param.text().strip()
 
         self.engine.save_config()
         self.engine.update_button_leds()
         self.engine.request_render()
         self.engine.log_event(f"Saved configuration for {kind} #{idx + 1}")
+
+    def _rebuild_page_buttons(self) -> None:
+        while self.page_bar_layout.count():
+            item = self.page_bar_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.page_buttons.clear()
+        self.page_bar_layout.addWidget(QLabel("Active Page:"))
+        for idx, page in enumerate(self.engine.profile.pages):
+            btn = QPushButton(f"{idx + 1}: {page.name}")
+            btn.setCheckable(True)
+            btn.setChecked(idx == self.engine.current_page_index)
+            btn.clicked.connect(lambda _checked, i=idx: self.engine.set_page(i))
+            self.page_buttons.append(btn)
+            self.page_bar_layout.addWidget(btn)
+        self.page_bar_layout.addStretch()
+
+    @staticmethod
+    def _format_twitch_dialog_status(tv) -> tuple[str, str]:
+        if not tv.configured:
+            return (
+                "Status: Not configured (enter Channel, Client ID & Secret, or set TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET).",
+                "#ffb300",
+            )
+        if tv.last_error:
+            return f"Status ({tv.channel}): Error — {tv.last_error}", "#ff5252"
+        if tv.live:
+            return (
+                f"Status ({tv.channel}): LIVE — {tv.viewer_count:,} viewers (peak {tv.peak_viewers:,})",
+                "#00ff66",
+            )
+        return f"Status ({tv.channel}): Connected — stream currently OFFLINE (0 viewers)", "#00e5ff"
+
+    def _open_twitch_settings_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Twitch Current Viewers (Helix API)")
+        dlg.setMinimumWidth(460)
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+
+        help_lbl = QLabel(
+            "Fetches live viewer counts from the official Twitch Helix API "
+            "(Client Credentials App Access Token). Create a free app at "
+            "https://dev.twitch.tv/console to obtain a Client ID and Client Secret, "
+            "or set TWITCH_CLIENT_ID / TWITCH_CLIENT_SECRET in your environment."
+        )
+        help_lbl.setWordWrap(True)
+        help_lbl.setStyleSheet("color: #9fb0c7; font-size: 12px;")
+        layout.addWidget(help_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        auto_ch = self.engine.twitch.effective_channel
+        inp_channel = QLineEdit(self.engine.profile.twitch_channel)
+        inp_channel.setPlaceholderText(
+            f"Auto-detected: {auto_ch}" if auto_ch else "e.g. StreamSG"
+        )
+        form.addRow("Twitch Channel:", inp_channel)
+
+        inp_client_id = QLineEdit(self.engine.profile.twitch_client_id)
+        inp_client_id.setPlaceholderText("Twitch App Client ID (or TWITCH_CLIENT_ID env var)")
+        form.addRow("Client ID:", inp_client_id)
+
+        secret_row = QHBoxLayout()
+        inp_client_secret = QLineEdit(self.engine.profile.twitch_client_secret)
+        inp_client_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        inp_client_secret.setPlaceholderText("Twitch App Client Secret (or TWITCH_CLIENT_SECRET)")
+        chk_show_secret = QCheckBox("Show")
+        chk_show_secret.toggled.connect(
+            lambda checked: inp_client_secret.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        secret_row.addWidget(inp_client_secret)
+        secret_row.addWidget(chk_show_secret)
+        form.addRow("Client Secret:", secret_row)
+
+        layout.addLayout(form)
+
+        chk_show_on_scene = QCheckBox("Show Current Viewers on active OBS Scene tile when live")
+        chk_show_on_scene.setChecked(self.engine.profile.show_viewers_on_active_scene)
+        layout.addWidget(chk_show_on_scene)
+
+        lbl_status = QLabel()
+        lbl_status.setWordWrap(True)
+        init_txt, init_col = self._format_twitch_dialog_status(self.engine.twitch.state)
+        lbl_status.setText(init_txt)
+        lbl_status.setStyleSheet(f"color: {init_col}; font-weight: bold;")
+        layout.addWidget(lbl_status)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        btn_save_test = QPushButton("Save & Test")
+        btn_save_test.setStyleSheet(
+            "background-color: #005a2b; border: 1px solid #00ff66; color: #ffffff; padding: 6px 14px;"
+        )
+        btn_close = QPushButton("Close")
+        btn_row.addWidget(btn_save_test)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        def _on_test_result(tv_state) -> None:
+            btn_save_test.setEnabled(True)
+            txt, col = self._format_twitch_dialog_status(tv_state)
+            lbl_status.setText(txt)
+            lbl_status.setStyleSheet(f"color: {col}; font-weight: bold;")
+            self._on_status_changed(
+                self.engine.driver.connected,
+                self.engine.driver.serial_number,
+                self.engine.driver.firmware_version,
+            )
+
+        def _on_save_and_test() -> None:
+            btn_save_test.setEnabled(False)
+            lbl_status.setText("Status: Testing Twitch Helix connection...")
+            lbl_status.setStyleSheet("color: #00e5ff; font-weight: bold;")
+            self.engine.configure_twitch(
+                channel=inp_channel.text(),
+                client_id=inp_client_id.text(),
+                client_secret=inp_client_secret.text(),
+                show_on_active_scene=chk_show_on_scene.isChecked(),
+            )
+            if not self.engine.twitch.state.configured:
+                _on_test_result(self.engine.twitch.state)
+                return
+
+            def _worker() -> None:
+                res = self.engine.twitch.poll_once(timeout=4.0)
+                self.signals.twitch_tested.emit(res)
+
+            threading.Thread(target=_worker, name="LinuxDeckTwitchTest", daemon=True).start()
+
+        def _cleanup(_res=None) -> None:
+            try:
+                self.signals.twitch_tested.disconnect(_on_test_result)
+            except Exception:
+                pass
+
+        self.signals.twitch_tested.connect(_on_test_result)
+        dlg.finished.connect(_cleanup)
+        btn_save_test.clicked.connect(_on_save_and_test)
+        btn_close.clicked.connect(dlg.accept)
+        dlg.exec()
+
+    def _open_sc_telemetry_dialog(self) -> None:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Star Citizen 5.0 Telemetry API (gRPC)")
+        dlg.setMinimumWidth(500)
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+
+        help_lbl = QLabel(
+            "Connects directly to Star Citizen 5.0's local gRPC Telemetry Service (127.0.0.1:2942) "
+            "for real-time ship instruments, state toggles, annunciators, pilot vitals, missions, "
+            "and keybind-free TriggerGameAction controls.\n\n"
+            "Enable in-game under Options → Comms, FOIP, VR & Head Tracking, or add to user.cfg:\n"
+            "  server.game.telemetry.enabled = 1\n"
+            "  server.game.telemetry.trigger.actions.enabled = 1"
+        )
+        help_lbl.setWordWrap(True)
+        help_lbl.setStyleSheet("color: #9fb0c7; font-size: 12px;")
+        layout.addWidget(help_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        chk_enabled = QCheckBox("Enable Star Citizen 5.0 gRPC Telemetry Client")
+        chk_enabled.setChecked(self.engine.profile.sc_telemetry_enabled)
+        form.addRow("", chk_enabled)
+
+        inp_host = QLineEdit(self.engine.profile.sc_telemetry_host)
+        inp_host.setPlaceholderText("127.0.0.1")
+        form.addRow("Host:", inp_host)
+
+        spin_port = QSpinBox()
+        spin_port.setRange(1, 65535)
+        spin_port.setValue(self.engine.profile.sc_telemetry_port)
+        form.addRow("Port:", spin_port)
+
+        pw_row = QHBoxLayout()
+        inp_passphrase = QLineEdit(self.engine.profile.sc_telemetry_passphrase)
+        inp_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        inp_passphrase.setPlaceholderText("Leave blank to auto-read from SC attributes.xml / user.cfg")
+        chk_show_pw = QCheckBox("Show")
+        chk_show_pw.toggled.connect(
+            lambda checked: inp_passphrase.setEchoMode(
+                QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+            )
+        )
+        btn_detect_pw = QPushButton("Auto-Detect")
+        btn_detect_pw.setToolTip("Scan local Star Citizen Wine/LUG prefix for GameTelemetryPassphrase")
+        pw_row.addWidget(inp_passphrase)
+        pw_row.addWidget(chk_show_pw)
+        pw_row.addWidget(btn_detect_pw)
+        form.addRow("Passphrase:", pw_row)
+
+        chk_auto_page = QCheckBox("Auto-switch pages by player context (Pilot / Mining / Salvage / On Foot)")
+        chk_auto_page.setChecked(self.engine.profile.sc_auto_page_switch)
+        form.addRow("", chk_auto_page)
+
+        layout.addLayout(form)
+
+        snap = self.engine.sc_telemetry.snapshot
+        status_col = (
+            "#00ff66"
+            if snap.connection_state == "CONNECTED"
+            else "#ffb300"
+            if snap.connection_state in ("AUTH_REQUIRED", "STALE", "CONNECTING")
+            else "#9fb0c7"
+        )
+        extra = f" — {snap.last_error}" if snap.last_error else ""
+        if snap.connection_state == "CONNECTED":
+            extra = (
+                f" — {snap.game_state}, {len(snap.triggerable_actions)} actions"
+                + (f", ship: {snap.vehicle_name}" if snap.has_vehicle else "")
+            )
+        lbl_status = QLabel(f"Status: {snap.connection_state}{extra}")
+        lbl_status.setWordWrap(True)
+        lbl_status.setStyleSheet(f"color: {status_col}; font-weight: bold;")
+        layout.addWidget(lbl_status)
+
+        def _on_detect_pw() -> None:
+            pw, src = discover_sc_passphrase()
+            if pw:
+                inp_passphrase.setText(pw)
+                lbl_status.setText(f"Auto-detected passphrase from {src}!")
+                lbl_status.setStyleSheet("color: #00ff66; font-weight: bold;")
+            else:
+                lbl_status.setText(
+                    "No GameTelemetryPassphrase found in local SC profiles. "
+                    "Enable Game Telemetry in-game first or paste it manually."
+                )
+                lbl_status.setStyleSheet("color: #ffb300; font-weight: bold;")
+
+        def _on_add_pages() -> None:
+            added = self.engine.add_sc5_cockpit_pages()
+            self._rebuild_page_buttons()
+            if added > 0:
+                lbl_status.setText(f"Added {added} SC 5.0 Cockpit Page(s) (SC: Pilot & SC: Ship & Vitals)!")
+                lbl_status.setStyleSheet("color: #00ff66; font-weight: bold;")
+            else:
+                lbl_status.setText("SC 5.0 Cockpit Pages are already in your profile.")
+                lbl_status.setStyleSheet("color: #00e5ff; font-weight: bold;")
+
+        def _on_save() -> None:
+            self.engine.configure_sc_telemetry(
+                enabled=chk_enabled.isChecked(),
+                host=inp_host.text().strip() or "127.0.0.1",
+                port=spin_port.value(),
+                passphrase=inp_passphrase.text().strip(),
+                auto_page_switch=chk_auto_page.isChecked(),
+            )
+            lbl_status.setText("Saved SC 5.0 Telemetry settings — reconnecting...")
+            lbl_status.setStyleSheet("color: #00e5ff; font-weight: bold;")
+
+        btn_row = QHBoxLayout()
+        btn_add_pages = QPushButton("Add SC 5.0 Cockpit Pages")
+        btn_add_pages.setToolTip("Append ready-to-use SC: Pilot and SC: Ship & Vitals pages to your deck")
+        btn_row.addWidget(btn_add_pages)
+        btn_row.addStretch()
+        btn_save = QPushButton("Save & Reconnect")
+        btn_save.setStyleSheet(
+            "background-color: #005a2b; border: 1px solid #00ff66; color: #ffffff; padding: 6px 14px;"
+        )
+        btn_close = QPushButton("Close")
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        btn_detect_pw.clicked.connect(_on_detect_pw)
+        btn_add_pages.clicked.connect(_on_add_pages)
+        btn_save.clicked.connect(_on_save)
+        btn_close.clicked.connect(dlg.accept)
+        dlg.exec()
 
     def _run_auto_configure(self) -> None:
         reply = QMessageBox.question(
@@ -731,9 +1162,14 @@ class StreamControllerMainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.engine.auto_configure_for_system()
+            self._rebuild_page_buttons()
             for i, dcfg in enumerate(self.engine.profile.dials[:6]):
                 self.dial_buttons[i].setText(f"Dial {i + 1}: {dcfg.label}")
             self._load_selection_into_inspector(self.selected_kind, self.selected_index)
+
+    def _on_shift_layer_toggled(self, checked: bool) -> None:
+        self.editing_shift_layer = checked
+        self._sync_hw_button_styles()
 
     def _trigger_selected_control(self) -> None:
         if self.selected_kind == "key":
@@ -742,10 +1178,26 @@ class StreamControllerMainWindow(QMainWindow):
             self.engine._on_hw_dial_press(self.selected_index, True)
         elif self.selected_kind == "button":
             self.engine._on_hw_button(self.selected_index, True)
+            if self.selected_index == 0:
+                self.engine._on_hw_button(0, False)
+        elif self.selected_kind == "shift_button" and self.selected_index > 0:
+            scfg = self.engine.profile.shift_buttons[self.selected_index]
+            self.engine._execute_button_or_key_action(scfg.action_type, scfg.param)
+            self.engine.update_button_leds(force=True)
+            self.engine.request_render()
 
     def _on_gui_hw_button_clicked(self, btn_idx: int) -> None:
+        if self.editing_shift_layer and btn_idx > 0 and btn_idx < len(self.engine.profile.shift_buttons):
+            self._load_selection_into_inspector("shift_button", btn_idx)
+            scfg = self.engine.profile.shift_buttons[btn_idx]
+            self.engine._execute_button_or_key_action(scfg.action_type, scfg.param)
+            self.engine.update_button_leds(force=True)
+            self.engine.request_render()
+            return
         self._load_selection_into_inspector("button", btn_idx)
         self.engine._on_hw_button(btn_idx, True)
+        if btn_idx == 0:
+            self.engine._on_hw_button(0, False)
 
     def _on_brightness_slider(self, value: int) -> None:
         self.engine.profile.brightness = value
@@ -771,20 +1223,32 @@ class StreamControllerMainWindow(QMainWindow):
 
     def _on_status_changed(self, connected: bool, serial_num: str, fw_ver: str) -> None:
         obs_str = "OBS: Connected" if self.engine.obs.connected else "OBS: Standby (WebSocket Ready)"
+        tv = self.engine.twitch.state
+        twitch_str = f" | Twitch: {tv.viewer_count:,} viewers" if tv.live else ""
         if connected:
             self.lbl_status.setText(
-                f"● Connected: {self.engine.driver.device_name} ({self.engine.driver.port_path}) | SN: {serial_num or 'N/A'} | FW: {fw_ver or '0.2.x'} | {obs_str}"
+                f"● Connected: {self.engine.driver.device_name} ({self.engine.driver.port_path}) | SN: {serial_num or 'N/A'} | FW: {fw_ver or '0.2.x'} | {obs_str}{twitch_str}"
             )
             self.lbl_status.setStyleSheet("font-weight: bold; color: #00ff66; font-size: 14px;")
         else:
-            self.lbl_status.setText(f"○ Disconnected (Waiting for Loupedeck / Razer Stream Controller) | {obs_str}")
+            self.lbl_status.setText(f"○ Disconnected (Waiting for Loupedeck / Razer Stream Controller) | {obs_str}{twitch_str}")
             self.lbl_status.setStyleSheet("font-weight: bold; color: #ff5252; font-size: 14px;")
 
     def _sync_hw_button_styles(self) -> None:
+        show_shift = self.editing_shift_layer or self.engine.is_shift_modifier_active()
         for idx, b_widget in enumerate(self.hw_btn_widgets):
-            r, g, b = self.engine.last_button_leds[idx]
-            bcfg = self.engine.profile.buttons[idx]
-            prefix = "Home" if idx == 0 else f"[{idx}]"
+            if show_shift and idx < len(self.engine.profile.shift_buttons):
+                bcfg = self.engine.profile.shift_buttons[idx]
+                if self.engine.is_shift_modifier_active():
+                    r, g, b = self.engine.last_button_leds[idx]
+                else:
+                    from .renderer import hex_to_rgb
+                    r, g, b = hex_to_rgb(bcfg.color)
+                prefix = "○ FN" if idx == 0 else f"○+{idx}"
+            else:
+                r, g, b = self.engine.last_button_leds[idx]
+                bcfg = self.engine.profile.buttons[idx]
+                prefix = "Home" if idx == 0 else f"[{idx}]"
             b_widget.setText(f"{prefix} {bcfg.label}")
             b_widget.setStyleSheet(
                 f"background-color: #161b24; border: 2px solid rgb({r},{g},{b}); color: rgb({max(160,r)},{max(160,g)},{max(160,b)});"
@@ -801,7 +1265,9 @@ class StreamControllerMainWindow(QMainWindow):
 
         unit_content = f"""[Unit]
 Description=LinuxDeck — Open-Source Loupedeck & Razer Stream Controller Daemon
-After=graphical-session.target pipewire.service
+After=graphical-session.target pipewire.service pulseaudio.service plasma-plasmashell.service
+Wants=graphical-session.target
+PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -809,11 +1275,18 @@ WorkingDirectory={repo_dir}
 ExecStart={python_bin} -m linuxdeck --tray
 Restart=on-failure
 RestartSec=3
+Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 """
         try:
+            legacy_link = os.path.join(service_dir, "default.target.wants", "linuxdeck.service")
+            if os.path.islink(legacy_link) or os.path.exists(legacy_link):
+                try:
+                    os.unlink(legacy_link)
+                except OSError:
+                    pass
             with open(service_file, "w", encoding="utf-8") as f:
                 f.write(unit_content)
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)

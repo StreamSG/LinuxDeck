@@ -70,6 +70,19 @@ class SystemProfileDiscovery:
     screenshot_cmd: str = "spectacle -r"
     lock_cmd: str = "loginctl lock-session"
 
+    has_star_citizen: bool = False
+    sc_telemetry_passphrase_found: bool = False
+    sc_telemetry_source: str = ""
+    sc_launch_cmd: str = field(default_factory=lambda: os.path.expanduser("~/Games/star-citizen/sc-launch-wrapper.sh"))
+    sc_vr_cmd: str = field(default_factory=lambda: os.path.expanduser("~/Games/star-citizen/sc-launch-wrapper.sh") + " --vr")
+    sc_flat_cmd: str = field(default_factory=lambda: os.path.expanduser("~/Games/star-citizen/sc-launch-wrapper.sh") + " --flat")
+    lug_helper_cmd: str = field(default_factory=lambda: os.path.expanduser("~/apps/lug-helper/lug-helper.sh"))
+    sc_inspect_key: str = "F3"
+    sc_salute_key: str = "KP3"
+    sc_wave_key: str = "KP9"
+    sc_sit_key: str = "KP4"
+    sc_atease_key: str = "KP1"
+
 
 def _shorten_audio_label(description: str, fallback: str) -> tuple[str, str, str]:
     """Extract a concise (tile_title, dial_label, match_query) from a PipeWire description."""
@@ -362,5 +375,77 @@ def discover_system_environment() -> SystemProfileDiscovery:
         if shutil.which(sc_bin):
             info.screenshot_cmd = sc_cmd
             break
+
+    # 6. Star Citizen Installation & Custom Keybinds (4.10.2 / LUG Helper)
+    sc_dir = os.path.expanduser("~/Games/star-citizen")
+    sc_wrapper = os.path.join(sc_dir, "sc-launch-wrapper.sh")
+    sc_launch = os.path.join(sc_dir, "sc-launch.sh")
+    lug_helper = os.path.expanduser("~/apps/lug-helper/lug-helper.sh")
+
+    if os.path.exists(sc_wrapper):
+        info.has_star_citizen = True
+        info.sc_launch_cmd = sc_wrapper
+        info.sc_vr_cmd = f"{sc_wrapper} --vr"
+        info.sc_flat_cmd = f"{sc_wrapper} --flat"
+    elif os.path.exists(sc_launch):
+        info.has_star_citizen = True
+        info.sc_launch_cmd = sc_launch
+        info.sc_vr_cmd = sc_launch
+        info.sc_flat_cmd = sc_launch
+
+    if os.path.exists(lug_helper):
+        info.lug_helper_cmd = lug_helper
+
+    actionmaps_path = os.path.join(
+        sc_dir,
+        "drive_c",
+        "Program Files",
+        "Roberts Space Industries",
+        "StarCitizen",
+        "LIVE",
+        "user",
+        "client",
+        "0",
+        "Profiles",
+        "default",
+        "actionmaps.xml",
+    )
+    if os.path.exists(actionmaps_path):
+        info.has_star_citizen = True
+        try:
+            with open(actionmaps_path, "r", encoding="utf-8", errors="ignore") as f:
+                xml_text = f.read()
+            for act_name, attr_name in [
+                ("inspect", "sc_inspect_key"),
+                ("emote_salute", "sc_salute_key"),
+                ("emote_wave", "sc_wave_key"),
+                ("emote_sit", "sc_sit_key"),
+                ("emote_atease", "sc_atease_key"),
+            ]:
+                m = re.search(
+                    rf'<action\s+name="{act_name}"[^>]*>.*?</action>',
+                    xml_text,
+                    re.DOTALL,
+                )
+                if m:
+                    kb_m = re.search(r'input="kb1_([^"\s]+)"', m.group(0))
+                    if kb_m and kb_m.group(1).strip():
+                        raw_k = kb_m.group(1).strip().upper()
+                        if raw_k.startswith("NP_"):
+                            raw_k = "KP" + raw_k[3:]
+                        setattr(info, attr_name, raw_k)
+        except Exception:
+            pass
+
+    try:
+        from .integrations.sc_telemetry import discover_sc_passphrase
+
+        sc_pw, sc_src = discover_sc_passphrase()
+        if sc_pw:
+            info.has_star_citizen = True
+            info.sc_telemetry_passphrase_found = True
+            info.sc_telemetry_source = sc_src
+    except Exception:
+        pass
 
     return info

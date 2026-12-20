@@ -52,6 +52,7 @@ if [[ -d "${HOME}/Desktop" ]]; then
     command -v gio >/dev/null 2>&1 && gio set "${HOME}/Desktop/LinuxDeck.desktop" metadata::trusted true >/dev/null 2>&1 || true
 fi
 
+rm -f "${SYSTEMD_USER_DIR}/default.target.wants/linuxdeck.service"
 cp "${REPO_DIR}/packaging/linuxdeck.service" "${SYSTEMD_USER_DIR}/linuxdeck.service"
 systemctl --user daemon-reload >/dev/null 2>&1 || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "${APPS_DIR}" >/dev/null 2>&1 || true

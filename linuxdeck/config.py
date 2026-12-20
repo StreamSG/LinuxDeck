@@ -35,7 +35,7 @@ class DialConfig:
 
     label: str = "VOL"
     accent_color: str = "#00FF66"
-    action_type: str = "audio"  # "audio", "brightness", "page_cycle"
+    action_type: str = "audio"  # "audio", "sc_dial", "brightness", "page_cycle"
     param: str = "default_sink"
     step: int = 4
 
@@ -68,6 +68,74 @@ class ProfileConfig:
     pages: list[PageConfig] = field(default_factory=list)
     dials: list[DialConfig] = field(default_factory=list)
     buttons: list[ButtonConfig] = field(default_factory=list)
+    shift_buttons: list[ButtonConfig] = field(default_factory=list)
+    twitch_channel: str = ""
+    twitch_client_id: str = ""
+    twitch_client_secret: str = ""
+    show_viewers_on_active_scene: bool = True
+    sc_telemetry_enabled: bool = True
+    sc_telemetry_host: str = "127.0.0.1"
+    sc_telemetry_port: int = 2942
+    sc_telemetry_passphrase: str = ""
+    sc_auto_page_switch: bool = False
+
+
+def create_sc_pilot_page() -> PageConfig:
+    """Star Citizen 5.0 live cockpit page: flight instruments, mode/quantum/gear/VTOL toggles, & caution."""
+    return PageConfig(
+        name="SC: Pilot",
+        accent_color="#00D2FF",
+        keys=[
+            KeyConfig("Speed", "chart", "#00E5FF", "sc_gauge", "speed"),
+            KeyConfig("Altitude", "chart", "#40C4FF", "sc_gauge", "altitude"),
+            KeyConfig("Shields", "ship", "#00E5FF", "sc_gauge", "shields"),
+            KeyConfig("Master Mode", "ship", "#B388FF", "sc_toggle", "master_mode"),
+            KeyConfig("Landing Gear", "ship", "#00E5FF", "sc_toggle", "gear"),
+            KeyConfig("VTOL", "ship", "#FFB300", "sc_toggle", "vtol"),
+            KeyConfig("Coupled", "ship", "#00E5FF", "sc_toggle", "coupled"),
+            KeyConfig("Quantum", "starmap", "#00D2FF", "sc_toggle", "quantum"),
+            KeyConfig("H2 Fuel", "batt", "#00FF66", "sc_gauge", "h2_fuel"),
+            KeyConfig("QT Fuel", "starmap", "#00D2FF", "sc_gauge", "qt_fuel"),
+            KeyConfig("ATC Call", "comms", "#00FF66", "sc_action", "v_atc_request"),
+            KeyConfig("Master Warn", "star", "#FF3355", "sc_annunciator", "summary"),
+        ],
+    )
+
+
+def create_sc_ship_vitals_page() -> PageConfig:
+    """Star Citizen 5.0 ship systems, pilot vitals, mission, location, and live performance page."""
+    return PageConfig(
+        name="SC: Ship & Vitals",
+        accent_color="#00FF66",
+        keys=[
+            KeyConfig("Power", "psu", "#00FF66", "sc_toggle", "power"),
+            KeyConfig("Engines", "boost", "#00E5FF", "sc_toggle", "engines"),
+            KeyConfig("Doors", "lock", "#00E5FF", "sc_toggle", "doors_open"),
+            KeyConfig("Lights", "brightness", "#FFD740", "sc_toggle", "lights"),
+            KeyConfig("Health", "medcross", "#00FF66", "sc_gauge", "health"),
+            KeyConfig("Oxygen", "visor", "#00E5FF", "sc_gauge", "oxygen"),
+            KeyConfig("CrimeStat", "lock", "#FF3355", "sc_gauge", "crimestat"),
+            KeyConfig("aUEC", "mobiglas", "#00FF66", "sc_gauge", "uec"),
+            KeyConfig("Location", "starmap", "#00D2FF", "sc_gauge", "location"),
+            KeyConfig("Mission", "mobiglas", "#FFD740", "sc_gauge", "mission"),
+            KeyConfig("Radar Ping", "comms", "#00E5FF", "sc_action", "v_invoke_ping:1200"),
+            KeyConfig("SC FPS", "gpu", "#00FF66", "sc_gauge", "fps"),
+        ],
+    )
+
+
+def create_default_shift_buttons() -> list[ButtonConfig]:
+    """Default second-layer shortcuts accessed by holding Circle (Button 0) + Buttons 1..7."""
+    return [
+        ButtonConfig("Shift ○", "#00E5FF", "page_cycle", "next"),
+        ButtonConfig("Page 6", "#00FF66", "page", "5"),
+        ButtonConfig("Page 7", "#00D2FF", "page", "6"),
+        ButtonConfig("Prev Track", "#00E5FF", "media", "Previous"),
+        ButtonConfig("Next Track", "#00E5FF", "media", "Next"),
+        ButtonConfig("Mute Out", "#FFB300", "audio_mute", "default_sink"),
+        ButtonConfig("Play/Pause", "#1DB954", "media", "PlayPause"),
+        ButtonConfig("Mute Mic", "#00E5FF", "audio_mute", "default_source"),
+    ]
 
 
 def create_default_profile() -> ProfileConfig:
@@ -87,8 +155,8 @@ def create_default_profile() -> ProfileConfig:
         name="Stream & OBS",
         accent_color="#00FF66",
         keys=[
-            KeyConfig(scene1[:12], "scene", "#00FF66", "obs_scene", scene1),
-            KeyConfig(scene2[:12], "scene", "#00E5FF", "obs_scene", scene2),
+            KeyConfig(scene1, "scene", "#00FF66", "obs_scene", scene1),
+            KeyConfig(scene2, "scene", "#00E5FF", "obs_scene", scene2),
             KeyConfig("Record", "record", "#FF3355", "obs_record", ""),
             KeyConfig("Stream", "stream", "#B388FF", "obs_stream", ""),
             KeyConfig(sys_info.primary_sink_title, "headset", "#00FF66", "audio_mute", "default_sink"),
@@ -194,6 +262,25 @@ def create_default_profile() -> ProfileConfig:
         ],
     )
 
+    page_sc = PageConfig(
+        name="Star Citizen",
+        accent_color="#00D2FF",
+        keys=[
+            KeyConfig("mobiGlas", "mobiglas", "#00E5FF", "keybind", "F1"),
+            KeyConfig("Starmap", "starmap", "#00D2FF", "keybind", "F2"),
+            KeyConfig("Comms", "comms", "#40C4FF", "keybind", "F11"),
+            KeyConfig("Chat HUD", "discord", "#7289DA", "keybind", "F12"),
+            KeyConfig("Accept [", "check", "#00FF66", "keybind", "LBracket"),
+            KeyConfig("Decline ]", "close", "#FF3355", "keybind", "RBracket"),
+            KeyConfig("3rd Cam", "camera", "#B388FF", "keybind", "F4"),
+            KeyConfig("Wipe Visor", "visor", "#00E5FF", "keybind", "LAlt+X"),
+            KeyConfig("Helmet", "visor", "#FFB300", "keybind", "LAlt+H"),
+            KeyConfig("Inspect", "keybind", "#40C4FF", "keybind", sys_info.sc_inspect_key),
+            KeyConfig("Salute", "star", "#FFD740", "keybind", sys_info.sc_salute_key),
+            KeyConfig("Launch SC", "ship", "#00FF66", "command", sys_info.sc_launch_cmd),
+        ],
+    )
+
     dial_2 = (
         DialConfig("EASYFX", "#FFB300", "audio", "easyeffects_sink", 4)
         if sys_info.has_easyeffects
@@ -210,22 +297,23 @@ def create_default_profile() -> ProfileConfig:
     ]
 
     buttons = [
-        ButtonConfig("Home", "#00FF00", "page", "0"),
+        ButtonConfig("Next Page", "#00FF00", "page_cycle", "next"),
         ButtonConfig("Page 1: OBS", "#00FF66", "page", "0"),
         ButtonConfig("Page 2: Audio", "#00E5FF", "page", "1"),
         ButtonConfig("Page 3: Stats", "#B388FF", "page", "2"),
         ButtonConfig("Page 4: Apps", "#FFB300", "page", "3"),
-        ButtonConfig("Mic Mute", "#00E5FF", "audio_mute", sys_info.primary_mic_query),
-        ButtonConfig("Audio Mute", "#00FF66", "audio_mute", "default_sink"),
+        ButtonConfig("Page 5: SC", "#00D2FF", "page", "4"),
+        ButtonConfig("Go Live", "#B388FF", "obs_stream", ""),
         ButtonConfig("OBS Record", "#FF3355", "obs_record", ""),
     ]
 
     return ProfileConfig(
         brightness=9,
         haptics_enabled=True,
-        pages=[page_stream, page_audio, page_telemetry, page_macros],
+        pages=[page_stream, page_audio, page_telemetry, page_macros, page_sc],
         dials=dials,
         buttons=buttons,
+        shift_buttons=create_default_shift_buttons(),
     )
 
 
@@ -262,6 +350,7 @@ def load_profile(path: str = CONFIG_PATH, force_autoconfig: bool = False) -> Pro
             )
         dials = [DialConfig(**d) for d in raw.get("dials", [])]
         buttons = [ButtonConfig(**b) for b in raw.get("buttons", [])]
+        shift_buttons = [ButtonConfig(**b) for b in raw.get("shift_buttons", [])]
         default_prof = create_default_profile()
         if not pages:
             pages = default_prof.pages
@@ -269,12 +358,26 @@ def load_profile(path: str = CONFIG_PATH, force_autoconfig: bool = False) -> Pro
             dials = default_prof.dials
         if len(buttons) < 8:
             buttons = default_prof.buttons
+        if len(shift_buttons) < 8:
+            defaults_shift = create_default_shift_buttons()
+            while len(shift_buttons) < 8:
+                shift_buttons.append(defaults_shift[len(shift_buttons)])
         return ProfileConfig(
             brightness=int(raw.get("brightness", 9)),
             haptics_enabled=bool(raw.get("haptics_enabled", True)),
             pages=pages,
             dials=dials[:6],
             buttons=buttons[:8],
+            shift_buttons=shift_buttons[:8],
+            twitch_channel=str(raw.get("twitch_channel", "") or ""),
+            twitch_client_id=str(raw.get("twitch_client_id", "") or ""),
+            twitch_client_secret=str(raw.get("twitch_client_secret", "") or ""),
+            show_viewers_on_active_scene=bool(raw.get("show_viewers_on_active_scene", True)),
+            sc_telemetry_enabled=bool(raw.get("sc_telemetry_enabled", True)),
+            sc_telemetry_host=str(raw.get("sc_telemetry_host", "127.0.0.1") or "127.0.0.1"),
+            sc_telemetry_port=int(raw.get("sc_telemetry_port", 2942) or 2942),
+            sc_telemetry_passphrase=str(raw.get("sc_telemetry_passphrase", "") or ""),
+            sc_auto_page_switch=bool(raw.get("sc_auto_page_switch", False)),
         )
     except Exception as exc:
         logger.error("Failed to load config %s (%s), generating auto-discovered profile.", path, exc)
@@ -283,6 +386,19 @@ def load_profile(path: str = CONFIG_PATH, force_autoconfig: bool = False) -> Pro
 
 def save_profile(profile: ProfileConfig, path: str = CONFIG_PATH) -> None:
     """Persist ProfileConfig to JSON."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(asdict(profile), f, indent=2)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    has_secret = bool(
+        str(profile.twitch_client_secret or "").strip()
+        or str(profile.sc_telemetry_passphrase or "").strip()
+    )
+    if has_secret:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(asdict(profile), f, indent=2)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(asdict(profile), f, indent=2)

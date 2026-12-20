@@ -1,6 +1,7 @@
 [Unit]
 Description=LinuxDeck — Open-Source Loupedeck & Razer Stream Controller Daemon
-After=graphical-session.target pipewire.service pulseaudio.service
+After=graphical-session.target pipewire.service pulseaudio.service plasma-plasmashell.service
+Wants=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
@@ -11,4 +12,4 @@ RestartSec=3
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
